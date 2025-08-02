@@ -4,17 +4,18 @@
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "usb/usb_host.h"
 #include "usb/uac_host.h"
-#include "esp_vfs_fat.h"
-#include "sdmmc_cmd.h"
+// #include "esp_vfs_fat.h"
+// #include "sdmmc_cmd.h"
 #include "driver/sdmmc_host.h"
 #include "driver/sdmmc_defs.h"
-#include <inttypes.h>// 包含 PRIu32 宏
+#include <inttypes.h> // 包含 PRIu32 宏
 #include "string.h"
-
+#include "esp_audio_dec.h"//esp_audio_dec_out_frame_t
 static const char *TAG = "UAC HOST";
 // 定义USB主机任务的优先级为5
 #define USB_HOST_TASK_PRIORITY 5
@@ -32,18 +33,27 @@ static const char *TAG = "UAC HOST";
 // 定义默认的USB音频类（UAC）通道数为2（立体声）
 #define DEFAULT_UAC_CH 2
 // 定义USB主机任务堆栈大小"usb_events"
-#define USB_HOST_TASK_STACK_SIZE 1024 * 3
+#define USB_HOST_TASK_STACK_SIZE 1024 * 4
 // 定义USB音频类（UAC）任务堆栈大小 "uac_events"
-#define UAC_TASK_STACK_SIZE 1024 * 3
+#define UAC_TASK_STACK_SIZE 1024 * 4
 // 定义USB音频类主机任务堆栈大小 "USB UAC Host"
-#define USB_UAC_Host_STACK_SIZE 1024 * 2
+#define USB_UAC_Host_STACK_SIZE 1024 * 6
+// UAC播放任务堆栈大小
+#define player_TASK_STACK_SIZE 1024 * 4
 
+// 定义用于传递解码后音频数据的队列
+QueueHandle_t uac_audio_data_queue;
 
 static QueueHandle_t s_event_queue = NULL;          // 事件队列
 uac_host_device_handle_t s_spk_dev_handle = NULL;   // USB音频设备句柄
 static uint32_t s_spk_curr_freq = DEFAULT_UAC_FREQ; // 当前扬声器采样频率
 static uint8_t s_spk_curr_bits = DEFAULT_UAC_BITS;  // 当前扬声器位深度
 static uint8_t s_spk_curr_ch = DEFAULT_UAC_CH;      // 当前扬声器通道数
+
+// UAC事件回调函数和用户数据
+static uac_event_callback_t s_uac_event_callback = NULL;
+static void *s_uac_callback_user_data = NULL;
+static SemaphoreHandle_t s_uac_device_mutex = NULL; // UAC设备访问互斥锁
 
 // USB音频设备回调函数声明
 static void uac_device_callback(uac_host_device_handle_t uac_device_handle, const uac_host_device_event_t event, void *arg);
@@ -88,7 +98,6 @@ typedef struct
     };
 } s_event_queue_t;
 
-
 /**
  * @brief USB音频设备回调函数
  *
@@ -100,10 +109,19 @@ static void uac_device_callback(uac_host_device_handle_t uac_device_handle, cons
 {
     if (event == UAC_HOST_DRIVER_EVENT_DISCONNECTED)
     { // 设备断开事件
-        // 先停止音频播放器
-        s_spk_dev_handle = NULL;
-        // audio_player_stop(); // 停止播放
+        // 线程安全地更新设备句柄
+        if (xSemaphoreTake(s_uac_device_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+            s_spk_dev_handle = NULL;
+            xSemaphoreGive(s_uac_device_mutex);
+        }
+        
         ESP_LOGI(TAG, "UAC Device disconnected");
+        
+        // 调用用户事件回调
+        if (s_uac_event_callback) {
+            s_uac_event_callback(false, s_uac_callback_user_data);
+        }
+        
         ESP_ERROR_CHECK(uac_host_device_close(uac_device_handle)); // 关闭设备
         return;
     }
@@ -211,7 +229,7 @@ static void uac_lib_task(void *arg)
                         .addr = addr,
                         .iface_num = iface_num,
                         .buffer_size = 16000,
-                        .buffer_threshold = 4000, 
+                        .buffer_threshold = 4000,
                         .callback = uac_device_callback,
                         .callback_arg = NULL,
                     };
@@ -233,8 +251,17 @@ static void uac_lib_task(void *arg)
                         return;
                     }
                     ESP_ERROR_CHECK(err);
-                    s_spk_dev_handle = uac_device_handle; // 更新设备句柄
-                    // xQueueSend(audio_file_queue, MOUNT_POINT MP3_FILE_NAME, portMAX_DELAY);// 发送文件路径
+                    
+                    // 线程安全地更新设备句柄
+                    if (xSemaphoreTake(s_uac_device_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+                        s_spk_dev_handle = uac_device_handle; // 更新设备句柄
+                        xSemaphoreGive(s_uac_device_mutex);
+                    }
+                    
+                    // 调用用户事件回调
+                    if (s_uac_event_callback) {
+                        s_uac_event_callback(true, s_uac_callback_user_data);
+                    }
 
                     break;
                 }
@@ -280,13 +307,46 @@ static void uac_lib_task(void *arg)
     ESP_ERROR_CHECK(uac_host_uninstall()); // 卸载UAC驱动
 }
 
-
+void uac_audio_player_task(void *pvParameters)
+{
+    while (1)
+    {
+        esp_audio_dec_out_frame_t out_frame;
+        if (xQueueReceive(uac_audio_data_queue, &out_frame, portMAX_DELAY) == pdTRUE)
+        {
+            if (out_frame.buffer)
+            {
+                // 线程安全地访问UAC设备句柄
+                if (xSemaphoreTake(s_uac_device_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                    if (s_spk_dev_handle) {
+                        esp_err_t write_ret = uac_host_device_write(s_spk_dev_handle, out_frame.buffer, out_frame.decoded_size, pdMS_TO_TICKS(100));
+                        if (write_ret != ESP_OK) {
+                            ESP_LOGW(TAG, "Failed to write audio data to UAC device, error: %d", write_ret);
+                        }
+                    } else {
+                        ESP_LOGW(TAG, "UAC device not available, dropping audio data");
+                    }
+                    xSemaphoreGive(s_uac_device_mutex);
+                } else {
+                    ESP_LOGW(TAG, "Failed to acquire UAC device mutex, dropping audio data");
+                }
+            }
+        }
+    }
+}
 
 /**
- * @brief 主函数
+ * @brief 主函数，程序入口
  */
 void uac_init(void)
 {
+    // 创建UAC设备访问互斥锁
+    s_uac_device_mutex = xSemaphoreCreateMutex();
+    if (!s_uac_device_mutex) {
+        ESP_LOGE(TAG, "Failed to create UAC device mutex");
+        return;
+    }
+    
     s_event_queue = xQueueCreate(10, sizeof(s_event_queue_t)); // 创建事件队列
     assert(s_event_queue != NULL);
 
@@ -297,4 +357,55 @@ void uac_init(void)
     ret = xTaskCreatePinnedToCore(usb_lib_task, "usb_events", USB_HOST_TASK_STACK_SIZE, (void *)uac_task_handle,
                                   USB_HOST_TASK_PRIORITY, NULL, 1); // 创建USB主机任务
     assert(ret == pdTRUE);
+
+    // 创建解码后音频数据队列
+    uac_audio_data_queue = xQueueCreate(5, sizeof(esp_audio_dec_out_frame_t));
+    if (uac_audio_data_queue == NULL)
+    {
+        ESP_LOGE(TAG, "Failed to create audio data queue");
+        return;
+    }
+    TaskHandle_t uac_player_task_handle = NULL;
+    // 创建播放任务
+    xTaskCreatePinnedToCore(uac_audio_player_task, "uac_audio_player_task", player_TASK_STACK_SIZE, NULL, 3, &uac_player_task_handle, 1);
+}
+
+bool uac_is_device_connected(void) {
+    bool connected = false;
+    if (s_uac_device_mutex && xSemaphoreTake(s_uac_device_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        connected = (s_spk_dev_handle != NULL);
+        xSemaphoreGive(s_uac_device_mutex);
+    }
+    return connected;
+}
+
+void uac_set_event_callback(uac_event_callback_t callback, void *user_data) {
+    s_uac_event_callback = callback;
+    s_uac_callback_user_data = user_data;
+}
+
+bool uac_wait_for_device(int timeout_ms) {
+    if (timeout_ms == 0) {
+        return uac_is_device_connected();
+    }
+    
+    TickType_t start_time = xTaskGetTickCount();
+    TickType_t timeout_ticks = (timeout_ms < 0) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
+    
+    while (1) {
+        if (uac_is_device_connected()) {
+            return true;
+        }
+        
+        if (timeout_ms >= 0) {
+            TickType_t elapsed = xTaskGetTickCount() - start_time;
+            if (elapsed >= timeout_ticks) {
+                break;
+            }
+        }
+        
+        vTaskDelay(pdMS_TO_TICKS(50)); // 50ms检查间隔
+    }
+    
+    return false;
 }

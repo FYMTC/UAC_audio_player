@@ -1,2 +1,5 @@
 .vscode
 build
+managed_components
+reference
+components/nau88c22
